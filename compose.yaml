@@ -1,0 +1,20 @@
+name: kgeu-bot
+
+services:
+  bot:
+    build: .
+    environment:
+      BOT_TOKEN: ${BOT_TOKEN:?Set BOT_TOKEN in .env}
+      BOT_DATABASE: /app/data/bot.sqlite3
+    volumes:
+      - bot_data:/app/data
+    init: true
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: '10m'
+        max-file: '3'
+
+volumes:
+  bot_data:
