@@ -3,16 +3,17 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.base import BaseSession
-from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
-from aiogram.methods import SendMessage
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
+from aiogram.methods import SendChatAction, SendMessage, SendMessageDraft, SetMessageReaction
 from aiogram.types import Update
 
 from kgeu_bot.handlers import create_router
 from kgeu_bot.kgeu import SourceUnavailable
+from kgeu_bot.message_pacing import MessagePacing
 from kgeu_bot.model import MOSCOW, Group, Lesson, Schedule
 from kgeu_bot.service import Delivery, Schedules, delivery_slot
 from kgeu_bot.store import Store
@@ -59,6 +60,9 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.clock = lambda: self.current
         self.session = TelegramSession()
         self.bot = Bot("123456:test", session=self.session)
+        animation_sleep = patch("kgeu_bot.reply_animation.sleep", new_callable=AsyncMock)
+        animation_sleep.start()
+        self.addCleanup(animation_sleep.stop)
 
     def tearDown(self):
         self.store.close()
@@ -227,7 +231,9 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.store.subscriber(CHAT))
         await press(first_confirmation)
         self.assertTrue(self.store.subscriber(CHAT).enabled)
+        checkpoint = len(self.session.requests)
         await dispatch(message=message("Сегодня"))
+        self.assertEqual(len(self.session.requests[checkpoint:]), 1)
         response = self.session.messages[-1]
         self.assertEqual(response.parse_mode, "HTML")
         self.assertIn("<b>Среда</b> · <code>25.11.2026</code>", response.text)
@@ -243,7 +249,9 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         week[stale_day] = replace(week[stale_day], stale=True)
         week[unavailable_day] = SourceUnavailable("timeout")
         source.schedules.side_effect = lambda _, days: {day: week[day] for day in days}
+        checkpoint = len(self.session.requests)
         await dispatch(message=message("На неделю"))
+        self.assertEqual(len(self.session.requests[checkpoint:]), 1)
         response = self.session.messages[-1]
         self.assertIn("<b>Без пар</b> · пн 23.11, вт 24.11, сб 28.11, вс 29.11", response.text)
         self.assertIn("В сохранённой версии пар нет.", response.text)
@@ -254,8 +262,12 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         await press(pause)
         await dispatch(message=message("Группа"))
         await dispatch(message=message("/cancel"))
+        checkpoint = len(self.session.requests)
         await dispatch(message=message(OTHER.name))
-        self.assertIn("Выберите действие в меню", self.session.messages[-1].text)
+        reaction, = self.session.requests[checkpoint:]
+        self.assertIsInstance(reaction, SetMessageReaction)
+        self.assertTrue(reaction.is_big)
+        self.assertEqual(reaction.reaction[0].emoji, "👍")
         self.assertEqual(self.store.subscriber(CHAT).group, GROUP)
         await dispatch(message=message("Группа"))
         await press(await choose("АУС-1-26"))
@@ -299,11 +311,70 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         ]
         for content, expected in samples:
             with self.subTest(content=content):
+                checkpoint = len(self.session.requests)
                 message_id = await send(**content)
-                response = self.session.messages[-1]
+                first, second, response = self.session.requests[checkpoint:]
+                self.assertIsInstance(first, SendMessageDraft)
+                self.assertIsInstance(second, SendMessageDraft)
+                self.assertEqual(first.draft_id, message_id)
+                self.assertEqual(second.draft_id, message_id)
+                self.assertTrue(second.text.startswith(first.text))
+                self.assertTrue(expected.startswith(second.text))
+                self.assertLess(len(first.text), len(second.text))
                 self.assertEqual(response.text, expected)
                 self.assertEqual(response.reply_parameters.message_id, message_id)
+
+        draft = SendMessageDraft(chat_id=CHAT, draft_id=1, text="preview")
+        self.session.failure = TelegramBadRequest(method=draft, message="draft unavailable")
+        checkpoint = len(self.session.requests)
+        message_id = await send(photo=[image])
+        preview, response = self.session.requests[checkpoint:]
+        self.assertIsInstance(preview, SendMessageDraft)
+        self.assertIsInstance(response, SendMessage)
+        self.assertEqual(response.text, "Нах мне твое фото")
+        self.assertEqual(response.reply_parameters.message_id, message_id)
         source.catalog.assert_not_awaited()
         await send(text=GROUP.name)
         source.catalog.assert_awaited_once_with("2026-2027")
         self.assertEqual(self.session.messages[-1].reply_markup.inline_keyboard[0][0].text, GROUP.label)
+
+    async def test_message_pacing_limits_each_chat_and_shows_typing_before_reply(self):
+        elapsed = 0
+        router = create_router(self.store, Schedules(AsyncMock(), self.store, self.clock))
+        router.message.middleware(MessagePacing(clock=lambda: elapsed))
+        dispatcher = Dispatcher()
+        dispatcher.include_router(router)
+
+        async def send(chat_id: int, text: str = "Привет"):
+            message_id = len(self.session.requests) + 1
+            update = Update.model_validate({"update_id": message_id, "message": {
+                "message_id": message_id,
+                "from": {"id": chat_id, "is_bot": False, "first_name": "Test"},
+                "chat": {"id": chat_id, "type": "private"},
+                "date": int(self.current.timestamp()),
+                "text": text,
+            }})
+            await dispatcher.feed_update(self.bot, update)
+
+        with patch("kgeu_bot.message_pacing.sleep", new_callable=AsyncMock) as pause:
+            for _ in range(7):
+                await send(CHAT)
+            self.assertEqual(len(self.session.requests), 6)
+            self.assertTrue(all(isinstance(request, SetMessageReaction) for request in self.session.requests))
+            pause.assert_not_awaited()
+
+            await send(CHAT + 1)
+            self.assertEqual(self.session.requests[-1].chat_id, CHAT + 1)
+            elapsed = 10
+            action = SendChatAction(chat_id=CHAT, action="typing")
+            self.session.failure = TelegramRetryAfter(method=action, message="slow down", retry_after=1)
+            checkpoint = len(self.session.requests)
+            await send(CHAT, "/cancel")
+            typing, first, second, reply = self.session.requests[checkpoint:]
+            self.assertIsInstance(typing, SendChatAction)
+            self.assertEqual(typing.action, "typing")
+            self.assertIsInstance(first, SendMessageDraft)
+            self.assertIsInstance(second, SendMessageDraft)
+            self.assertIsInstance(reply, SendMessage)
+            self.assertEqual(reply.chat_id, CHAT)
+            pause.assert_awaited_once_with(0.8)

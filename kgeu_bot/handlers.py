@@ -11,12 +11,13 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
     CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, Message,
-    ReplyKeyboardMarkup,
+    ReactionTypeEmoji, ReplyKeyboardMarkup,
 )
 
 from .kgeu import SourceUnavailable, UndatedSchedule
 from .messages import day_note, empty_days_note, schedule_blocks, schedule_title, split_message
 from .model import Schedule, monday, search_groups
+from .reply_animation import animated_answer
 from .service import Schedules
 from .store import Store
 
@@ -79,7 +80,7 @@ def create_router(store: Store, schedules: Schedules) -> Router:
         else:
             await state.set_state(GroupSearch.name)
             body = "Введите название учебной группы, например ИМСм-1-26."
-        await message.answer(body, reply_markup=MENU)
+        await animated_answer(message, body, reply_markup=MENU)
 
     @router.message(Command("group"))
     @router.message(F.text == "Группа")
@@ -87,12 +88,12 @@ def create_router(store: Store, schedules: Schedules) -> Router:
         await state.set_state(GroupSearch.name)
         subscription = store.subscriber(message.chat.id)
         current = f"Сейчас выбрана {subscription.group.label}.\n" if subscription else ""
-        await message.answer(f"{current}Введите название учебной группы. Для выхода отправьте /cancel.")
+        await animated_answer(message, f"{current}Введите название учебной группы. Для выхода отправьте /cancel.")
 
     @router.message(Command("cancel"))
     async def cancel(message: Message, state: FSMContext):
         await state.clear()
-        await message.answer("Поиск группы закрыт.", reply_markup=MENU)
+        await animated_answer(message, "Поиск группы закрыт.", reply_markup=MENU)
 
     async def show_schedule(message: Message, period: str, state: FSMContext):
         await state.clear()
@@ -148,7 +149,7 @@ def create_router(store: Store, schedules: Schedules) -> Router:
         await state.clear()
         subscription = store.subscriber(message.chat.id)
         if not subscription:
-            await message.answer("Сначала выберите учебную группу.", reply_markup=MENU)
+            await animated_answer(message, "Сначала выберите учебную группу.", reply_markup=MENU)
             return
         if subscription.enabled:
             body = "Уведомления включены. Расписание приходит в 08:00 МСК в дни с парами."
@@ -156,8 +157,8 @@ def create_router(store: Store, schedules: Schedules) -> Router:
         else:
             body = "Уведомления приостановлены. Расписание доступно по кнопкам меню."
             label = "Возобновить"
-        await message.answer(
-            body, reply_markup=inline_button(label, NoticeAction(enabled=not subscription.enabled)),
+        await animated_answer(
+            message, body, reply_markup=inline_button(label, NoticeAction(enabled=not subscription.enabled)),
         )
 
     @router.message(Command("notifications"))
@@ -191,50 +192,50 @@ def create_router(store: Store, schedules: Schedules) -> Router:
         try:
             catalog = await schedules.catalog()
         except SourceUnavailable:
-            await message.answer("Каталог групп сейчас недоступен. Попробуйте позже.")
+            await animated_answer(message, "Каталог групп сейчас недоступен. Попробуйте позже.")
             return
 
         group = next((group for group in catalog.groups if group.id == callback_data.id), None)
         if catalog.year != callback_data.year or group is None:
             await state.set_state(GroupSearch.name)
-            await message.answer("Эта выдача устарела. Введите название группы ещё раз.")
+            await animated_answer(message, "Эта выдача устарела. Введите название группы ещё раз.")
             return
         if callback_data.action == "confirm":
             subscription = store.select_group(message.chat.id, group, schedules.clock())
             await state.clear()
             status = "включены" if subscription.enabled else "приостановлены"
-            await message.answer(f"Группа {group.label} выбрана. Уведомления {status}.", reply_markup=MENU)
+            await animated_answer(message, f"Группа {group.label} выбрана. Уведомления {status}.", reply_markup=MENU)
         elif callback_data.action == "pick":
             current = store.subscriber(message.chat.id)
             label = "Выбрать группу" if current else "Выбрать и подписаться"
-            await message.answer(
-                group.label,
+            await animated_answer(
+                message, group.label,
                 reply_markup=inline_button(label, GroupAction(action="confirm", year=catalog.year, id=group.id)),
             )
 
     @router.message(F.photo)
     async def photo(message: Message):
-        await message.reply("Нах мне твое фото")
+        await animated_answer(message, "Нах мне твое фото", reply=True)
 
     @router.message(F.document)
     async def document(message: Message):
-        await message.reply("Нах мне твой файл")
+        await animated_answer(message, "Нах мне твой файл", reply=True)
 
     @router.message(F.sticker | F.dice)
     @router.message(F.text.func(is_emoji_only))
     async def sticker(message: Message):
-        await message.reply(STICKER_REPLY)
+        await animated_answer(message, STICKER_REPLY, reply=True)
 
     @router.message(F.audio | F.voice)
     async def audio(message: Message):
-        await message.reply("потом послушаю, занят, сори")
+        await animated_answer(message, "потом послушаю, занят, сори", reply=True)
 
     @router.message(GroupSearch.name, F.text, ~F.text.startswith("/"))
     async def search(message: Message):
         try:
             catalog = await schedules.catalog()
         except SourceUnavailable:
-            await message.answer("Каталог групп сейчас недоступен. Попробуйте позже.")
+            await animated_answer(message, "Каталог групп сейчас недоступен. Попробуйте позже.")
             return
         groups, total = search_groups(catalog.groups, message.text)
         if not groups:
@@ -254,10 +255,10 @@ def create_router(store: Store, schedules: Schedules) -> Router:
                 )]
                 for group in groups
             ])
-        await message.answer(body, reply_markup=keyboard)
+        await animated_answer(message, body, reply_markup=keyboard)
 
-    @router.message(F.text)
-    async def menu_hint(message: Message):
-        await message.answer("Я тут за расписание отвечаю. Выбери действие в меню.", reply_markup=MENU)
+    @router.message(F.text, flags={"typing": False})
+    async def acknowledge_text(message: Message):
+        await message.react([ReactionTypeEmoji(emoji="👍")], is_big=True)
 
     return router

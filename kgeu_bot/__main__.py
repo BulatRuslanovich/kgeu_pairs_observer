@@ -12,6 +12,7 @@ from aiogram.utils.token import TokenValidationError
 
 from .handlers import create_router
 from .kgeu import BASE_URL, KgeuClient
+from .message_pacing import MessagePacing
 from .service import Delivery, Schedules
 from .store import Store
 
@@ -46,7 +47,9 @@ async def serve():
             client = KgeuClient(session)
             schedules = Schedules(client, store)
             dispatcher = Dispatcher(events_isolation=SimpleEventIsolation())
-            dispatcher.include_router(create_router(store, schedules))
+            router = create_router(store, schedules)
+            router.message.middleware(MessagePacing())
+            dispatcher.include_router(router)
             try:
                 await bot.delete_webhook(drop_pending_updates=False)
                 await bot.set_my_commands(COMMANDS)
