@@ -11,7 +11,7 @@ from aiogram.utils.formatting import Bold
 
 from kgeu_bot.kgeu import KgeuClient, SourceUnavailable, UndatedSchedule, parse_catalog, parse_week
 from kgeu_bot.messages import format_lesson, schedule_blocks, split_message
-from kgeu_bot.model import MOSCOW, Group, Lesson, Schedule, academic_year, search_groups
+from kgeu_bot.model import MOSCOW, Group, Lesson, Schedule, Teacher, academic_year, search_groups
 from kgeu_bot.service import Schedules
 from kgeu_bot.store import Store
 
@@ -50,6 +50,21 @@ def payload(rows, start=MONDAY, cyclical=False):
 
 
 class SourceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_teacher_week_checks_teacher_code_and_preserves_groups(self):
+        client = KgeuClient(None, clock=lambda: NOW)
+        teacher = Teacher(26, "Абдулин Сергей Айдарович")
+        data = payload([row(WEDNESDAY, кодПреподавателя=26, группа=name) for name in ("А", "Б")])
+        data["data"]["info"].update(group={"groupID": None}, prepod={"name": "Абдулин С. А.", "userID": 1232})
+        client._get = AsyncMock(return_value=data)
+        result = await client.schedules(teacher, [WEDNESDAY])
+        client._get.assert_awaited_once_with("/api/Rasp", {
+            "idTeacher": 26, "sdate": "2026-11-23", "year": "2026-2027",
+        })
+        self.assertEqual([lesson.group for lesson in result[WEDNESDAY].lessons], ["А", "Б"])
+        data["data"]["rasp"][0]["кодПреподавателя"] = 99
+        with self.assertRaises(SourceUnavailable):
+            parse_week(data, teacher, NOW)
+
     async def test_week_fetch_filters_dates_and_covers_sunday(self):
         client = KgeuClient(None, clock=lambda: NOW)
         first = row(WEDNESDAY)

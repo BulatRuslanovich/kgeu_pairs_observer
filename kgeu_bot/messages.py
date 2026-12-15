@@ -41,7 +41,9 @@ def format_lesson(lesson: Lesson) -> Text:
     title = Bold(parts[1] if kind else lesson.subject)
 
     details = []
-    if lesson.teacher:
+    if lesson.group:
+        details.append(lesson.group)
+    elif lesson.teacher:
         details.append(lesson.teacher)
     if lesson.subgroup:
         details.append(f"Подгруппа {lesson.subgroup}")

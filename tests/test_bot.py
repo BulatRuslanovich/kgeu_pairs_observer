@@ -14,7 +14,7 @@ from aiogram.types import Update
 from kgeu_bot.handlers import create_router
 from kgeu_bot.kgeu import SourceUnavailable
 from kgeu_bot.message_pacing import MessagePacing
-from kgeu_bot.model import MOSCOW, Group, Lesson, Schedule
+from kgeu_bot.model import MOSCOW, Group, Lesson, Schedule, Teacher
 from kgeu_bot.service import Delivery, Schedules, delivery_slot
 from kgeu_bot.store import Store
 
@@ -191,6 +191,53 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         await Delivery(self.bot, self.store, self.clock).send_next()
         self.assertEqual(self.session.messages[-1].text, body)
         self.assertIsNone(self.session.messages[-1].parse_mode)
+
+    async def test_teacher_search_navigation_and_separate_cache(self):
+        source = AsyncMock()
+        teacher = Teacher(GROUP.id, "Семёнов Иван Петрович")
+        source.teachers.return_value = [teacher, Teacher(2, "Семёнов Александр Петрович")]
+        source.schedules.side_effect = lambda target, days: {
+            day: Schedule(day, (replace(LESSON, group="А-1"),) if day == DAY else (), self.current)
+            for day in days
+        }
+        dispatcher = Dispatcher()
+        dispatcher.include_router(create_router(self.store, Schedules(source, self.store, self.clock)))
+        user = {"id": CHAT, "is_bot": False, "first_name": "Test"}
+
+        async def send(text="", callback=None):
+            message = {
+                "message_id": 1, "from": user, "chat": {"id": CHAT, "type": "private"},
+                "date": int(self.current.timestamp()), "text": text or "Меню",
+            }
+            fields = {"message": message}
+            if callback:
+                fields = {"callback_query": {
+                    "id": "1", "from": user, "message": message,
+                    "chat_instance": "test", "data": callback,
+                }}
+            await dispatcher.feed_update(self.bot, Update.model_validate({"update_id": 1, **fields}))
+            return self.session.messages[-1]
+
+        await send("Преподаватель")
+        self.assertIn("не найден", (await send("Петров")).text)
+        self.assertEqual(len((await send("Семен")).reply_markup.inline_keyboard), 2)
+        choices = (await send("/teacher семенов и.п.")).reply_markup.inline_keyboard
+        self.assertEqual(len(choices), 1)
+        week = await send(callback=choices[0][0].callback_data)
+        self.assertIn(teacher.name, week.text)
+        self.assertIn("А-1", week.text)
+        self.assertIsNone(self.store.subscriber(CHAT))
+        self.assertIsNone(self.store.cached_schedule(GROUP.id, DAY))
+        self.enroll()
+        subscription = self.store.subscriber(CHAT)
+        buttons = week.reply_markup.inline_keyboard
+        today = await send(callback=buttons[0][0].callback_data)
+        self.assertIn("на сегодня", today.text)
+        source.schedules.assert_awaited_once()
+        following = await send(callback=buttons[1][1].callback_data)
+        self.assertIn("пн 30.11", following.text)
+        self.assertEqual(self.store.subscriber(CHAT), subscription)
+        source.teachers.assert_awaited_once_with("2026-2027")
 
     async def test_search_confirmation_pause_change_and_manual_schedule(self):
         source = AsyncMock()

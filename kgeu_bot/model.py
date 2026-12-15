@@ -56,6 +56,29 @@ def search_groups(groups: list[Group], query: str, limit: int = 8) -> tuple[list
     return [group for _, group in matches[:limit]], len(matches)
 
 
+@dataclass(frozen=True)
+class Teacher:
+    id: int
+    name: str
+
+
+def normalize_name(text: str) -> str:
+    return normalize_group(text).replace("ё", "е").replace(".", "")
+
+
+def search_teachers(teachers: list[Teacher], query: str) -> list[Teacher]:
+    needle = normalize_name(query)
+    if not needle:
+        return []
+    matches = []
+    for teacher in teachers:
+        surname, *names = teacher.name.split()
+        short = surname + "".join(part[0] for part in names)
+        if normalize_name(teacher.name).startswith(needle) or normalize_name(short).startswith(needle):
+            matches.append(teacher)
+    return sorted(matches, key=lambda t: (normalize_name(t.name.split()[0]) != needle, t.name))
+
+
 @dataclass(frozen=True, order=True)
 class Lesson:
     start: str
@@ -66,6 +89,7 @@ class Lesson:
     subgroup: int = 0
     replacement: bool = False
     source_id: int | None = field(default=None, compare=False)
+    group: str = ""
 
     def ends_at(self, day: date) -> datetime:
         end_day = day + timedelta(days=self.end < self.start)

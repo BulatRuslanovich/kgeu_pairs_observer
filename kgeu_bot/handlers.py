@@ -6,6 +6,7 @@ from datetime import timedelta
 from aiogram import F, Router
 from aiogram.enums import ParseMode
 from aiogram.filters import Command, CommandStart
+from aiogram.filters.command import CommandObject
 from aiogram.filters.callback_data import CallbackData
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -16,7 +17,7 @@ from aiogram.types import (
 
 from .kgeu import SourceUnavailable, UndatedSchedule
 from .messages import day_note, empty_days_note, schedule_blocks, schedule_title, split_message
-from .model import Schedule, monday, search_groups
+from .model import Schedule, Teacher, monday, search_groups, search_teachers
 from .reply_animation import animated_answer
 from .service import Schedules
 from .store import Store
@@ -24,13 +25,14 @@ from .store import Store
 MENU = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text=label) for label in ("Сегодня", "Завтра", "На неделю")],
-        [KeyboardButton(text=label) for label in ("Группа", "Уведомления")],
+        [KeyboardButton(text=label) for label in ("Группа", "Преподаватель", "Уведомления")],
     ],
     resize_keyboard=True,
 )
 SCHEDULE_TITLES = {
     "today": "Расписание на сегодня",
     "tomorrow": "Расписание на завтра",
+    "next": "Расписание на следующую неделю",
     "week": "Расписание на неделю",
 }
 STICKER_REPLY = "Я бот, а не собеседник которому нечего ответить"
@@ -38,6 +40,16 @@ STICKER_REPLY = "Я бот, а не собеседник которому неч
 
 class GroupSearch(StatesGroup):
     name = State()
+
+
+class TeacherSearch(StatesGroup):
+    name = State()
+
+
+class TeacherAction(CallbackData, prefix="teacher"):
+    year: str
+    id: int
+    period: str = "week"
 
 
 class GroupAction(CallbackData, prefix="group"):
@@ -80,6 +92,7 @@ def create_router(store: Store, schedules: Schedules) -> Router:
         else:
             await state.set_state(GroupSearch.name)
             body = "Введите название учебной группы, например ИМСм-1-26."
+        body += "\nРасписание преподавателя — /teacher или кнопка «Преподаватель»."
         await animated_answer(message, body, reply_markup=MENU)
 
     @router.message(Command("group"))
@@ -93,28 +106,35 @@ def create_router(store: Store, schedules: Schedules) -> Router:
     @router.message(Command("cancel"))
     async def cancel(message: Message, state: FSMContext):
         await state.clear()
-        await animated_answer(message, "Поиск группы закрыт.", reply_markup=MENU)
+        await animated_answer(message, "Поиск закрыт.", reply_markup=MENU)
 
-    async def show_schedule(message: Message, period: str, state: FSMContext):
+    async def show_schedule(
+        message: Message, period: str, state: FSMContext, teacher: Teacher | None = None,
+        keyboard: InlineKeyboardMarkup | None = None,
+    ):
         await state.clear()
-        subscription = store.subscriber(message.chat.id)
-        if not subscription:
-            await message.answer("Сначала выберите учебную группу.", reply_markup=MENU)
-            return
+        if teacher:
+            target, label = teacher, teacher.name
+        else:
+            subscription = store.subscriber(message.chat.id)
+            if not subscription:
+                await message.answer("Сначала выберите учебную группу.", reply_markup=MENU)
+                return
+            target, label = subscription.group.id, subscription.group.label
         today = schedules.clock().date()
-        if period == "week":
-            start = monday(today)
+        if period in ("week", "next"):
+            start = monday(today) + timedelta(weeks=int(period == "next"))
             days = [start + timedelta(days=offset) for offset in range(7)]
         else:
             days = [today + timedelta(days=period == "tomorrow")]
 
-        result = await schedules.manual(subscription.group.id, days)
-        blocks = [schedule_title(SCHEDULE_TITLES[period], subscription.group.label)]
+        result = await schedules.manual(target, days)
+        blocks = [schedule_title(SCHEDULE_TITLES[period], label)]
         free_days = []
         for day in days:
             response = result[day]
             if isinstance(response, Schedule):
-                if period == "week" and not response.lessons and not response.stale:
+                if len(days) > 1 and not response.lessons and not response.stale:
                     free_days.append(day)
                 else:
                     blocks.extend(schedule_blocks(response))
@@ -125,10 +145,69 @@ def create_router(store: Store, schedules: Schedules) -> Router:
         if free_days:
             blocks.append(empty_days_note(free_days))
 
-        for index, part in enumerate(split_message(blocks)):
+        parts = split_message(blocks)
+        for index, part in enumerate(parts):
             if index:
                 await asyncio.sleep(1)
-            await message.answer(part, parse_mode=ParseMode.HTML)
+            await message.answer(
+                part, parse_mode=ParseMode.HTML,
+                reply_markup=keyboard if index == len(parts) - 1 else None,
+            )
+
+    async def find_teacher(message: Message, query: str):
+        try:
+            year, teachers = await schedules.teachers()
+        except SourceUnavailable:
+            await message.answer("Каталог преподавателей недоступен. Повторите поиск позже.")
+            return
+        matches = search_teachers(teachers, query)
+        if not matches:
+            await message.answer("Преподаватель не найден. Проверьте фамилию или отправьте /cancel.")
+            return
+        body = "Выберите преподавателя, чтобы открыть расписание на неделю."
+        if len(matches) > 8:
+            body += f"\nПоказаны первые 8 из {len(matches)}. Можно уточнить фамилию и инициалы."
+        await message.answer(body, reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(
+                text=t.name, callback_data=TeacherAction(year=year, id=t.id).pack(),
+            )] for t in matches[:8]
+        ]))
+
+    @router.message(Command("teacher"))
+    @router.message(F.text == "Преподаватель")
+    async def teacher_help(message: Message, state: FSMContext, command: CommandObject | None = None):
+        await state.set_state(TeacherSearch.name)
+        if command and command.args:
+            await find_teacher(message, command.args)
+        else:
+            await message.answer("Введите фамилию, например Абдулин или Абдулин С. А. Для выхода — /cancel.")
+
+    @router.callback_query(TeacherAction.filter())
+    async def teacher_schedule(query: CallbackQuery, callback_data: TeacherAction, state: FSMContext):
+        await query.answer()
+        message = query.message
+        if not isinstance(message, Message) or callback_data.period not in SCHEDULE_TITLES:
+            return
+        try:
+            year, teachers = await schedules.teachers()
+        except SourceUnavailable:
+            await message.answer("Каталог преподавателей недоступен. Попробуйте позже.")
+            return
+        teacher = next((t for t in teachers if t.id == callback_data.id), None)
+        if not teacher or year != callback_data.year:
+            await state.set_state(TeacherSearch.name)
+            await message.answer("Список устарел. Введите фамилию преподавателя ещё раз.")
+            return
+
+        def button(period: str, text: str):
+            data = TeacherAction(year=year, id=teacher.id, period=period)
+            return InlineKeyboardButton(text=text, callback_data=data.pack())
+
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [button("today", "Сегодня"), button("tomorrow", "Завтра")],
+            [button("week", "Эта неделя"), button("next", "Следующая неделя")],
+        ])
+        await show_schedule(message, callback_data.period, state, teacher, keyboard)
 
     @router.message(Command("today"))
     @router.message(F.text == "Сегодня")
@@ -229,6 +308,10 @@ def create_router(store: Store, schedules: Schedules) -> Router:
     @router.message(F.audio | F.voice)
     async def audio(message: Message):
         await animated_answer(message, "потом послушаю, занят, сори", reply=True)
+
+    @router.message(TeacherSearch.name, F.text, ~F.text.startswith("/"))
+    async def teacher_search(message: Message):
+        await find_teacher(message, message.text)
 
     @router.message(GroupSearch.name, F.text, ~F.text.startswith("/"))
     async def search(message: Message):

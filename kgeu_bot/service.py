@@ -10,7 +10,7 @@ from aiogram.exceptions import (
 )
 
 from .kgeu import KgeuClient, SourceUnavailable
-from .model import MOSCOW, Group, Schedule, academic_year, now_moscow
+from .model import MOSCOW, Group, Schedule, Teacher, academic_year, now_moscow
 from .store import CHECK_INTERVAL, END_OF_DELIVERY, MORNING, Store
 
 logger = logging.getLogger(__name__)
@@ -28,6 +28,8 @@ class Schedules:
         self.client = client
         self.store = store
         self.clock = clock
+        self.teacher_lock = asyncio.Lock()
+        self.teacher_cache: tuple[str, datetime, list[Teacher]] | None = None
         self.catalog_lock = asyncio.Lock()
         self.catalog_retry: tuple[str, datetime] | None = None
 
@@ -54,9 +56,30 @@ class Schedules:
                 return Catalog(cache[0], cache[2], stale=True)
             raise SourceUnavailable("Каталог групп сейчас недоступен")
 
-    async def manual(self, group_id: int, days: list[date]) -> dict[date, Schedule | SourceUnavailable]:
+    async def teachers(self) -> tuple[str, list[Teacher]]:
+        async with self.teacher_lock:
+            now = self.clock()
+            year = academic_year(now.date())
+            cache = self.teacher_cache
+            if cache and cache[0] == year and now < cache[1]:
+                return year, cache[2]
+            try:
+                teachers = await self.client.teachers(year)
+            except SourceUnavailable:
+                if not cache or cache[0] != year:
+                    raise
+                self.teacher_cache = (year, now + CHECK_INTERVAL, cache[2])
+                return year, cache[2]
+            self.teacher_cache = (year, now + timedelta(days=1), teachers)
+            return year, teachers
+
+    async def manual(
+        self, target: int | Teacher, days: list[date],
+    ) -> dict[date, Schedule | SourceUnavailable]:
+        # Catalog IDs are positive. Reserve negative cache keys for teacher schedules.
+        cache_id = -target.id if isinstance(target, Teacher) else target
         now = self.clock()
-        cached = {day: self.store.cached_schedule(group_id, day) for day in days}
+        cached = {day: self.store.cached_schedule(cache_id, day) for day in days}
         result = {
             day: replace(schedule, stale=False)
             for day, schedule in cached.items()
@@ -65,9 +88,9 @@ class Schedules:
         pending = [day for day in days if day not in result]
         if not pending:
             return result
-        for day, response in (await self.client.schedules(group_id, pending)).items():
+        for day, response in (await self.client.schedules(target, pending)).items():
             if isinstance(response, Schedule):
-                self.store.save_schedule(group_id, response)
+                self.store.save_schedule(cache_id, response)
             else:
                 response = cached[day] or response
             result[day] = response

@@ -22,6 +22,7 @@ COMMANDS = [
     BotCommand(command="today", description="Расписание на сегодня"),
     BotCommand(command="tomorrow", description="Расписание на завтра"),
     BotCommand(command="week", description="Расписание на эту неделю"),
+    BotCommand(command="teacher", description="Расписание преподавателя"),
     BotCommand(command="group", description="Выбрать группу"),
     BotCommand(command="notifications", description="Настроить уведомления"),
 ]

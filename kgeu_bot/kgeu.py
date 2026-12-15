@@ -6,7 +6,7 @@ from email.utils import parsedate_to_datetime
 
 import aiohttp
 
-from .model import Group, Lesson, Schedule, academic_year, monday, now_moscow
+from .model import Group, Lesson, Schedule, Teacher, academic_year, monday, now_moscow
 
 BASE_URL = "https://kabinet.kgeu.ru"
 
@@ -73,13 +73,20 @@ class Week:
         return self.start <= day < self.end
 
 
-def parse_week(payload, group_id: int, checked_at: datetime) -> Week:
+def parse_week(payload, target: int | Teacher, checked_at: datetime) -> Week:
     try:
         data = data_field(payload)
         info = data["info"]
         rows = data["rasp"]
         cyclical = data["isCyclicalSchedule"]
-        if info["group"]["groupID"] != group_id or not isinstance(rows, list) or type(cyclical) is not bool:
+        teacher = isinstance(target, Teacher)
+        if teacher:
+            # prepod.userID identifies a user account, not the teacher catalog entry.
+            if not clean_text(info["prepod"]["name"]):
+                raise ValueError
+        elif info["group"]["groupID"] != target:
+            raise ValueError
+        if not isinstance(rows, list) or type(cyclical) is not bool:
             raise ValueError
 
         by_day: dict[date, dict[Lesson, Lesson]] = {}
@@ -87,6 +94,8 @@ def parse_week(payload, group_id: int, checked_at: datetime) -> Week:
             if cyclical and row.get("дата") is None:
                 continue
 
+            if teacher and row["кодПреподавателя"] != target.id:
+                raise ValueError
             day = wire_date(row["дата"])
             subject = clean_text(row["дисциплина"])
             subgroup = row.get("номерПодгруппы") or 0
@@ -103,6 +112,7 @@ def parse_week(payload, group_id: int, checked_at: datetime) -> Week:
                 subgroup,
                 replacement,
                 source_id if type(source_id) is int else None,
+                group=clean_text(row.get("группа")) if teacher else "",
             )
             lessons = by_day.setdefault(day, {})
             previous = lessons.get(lesson)
@@ -149,7 +159,7 @@ class KgeuClient:
         self.connections = asyncio.Semaphore(4)
         self.next_request = 0.0
         self.pause_until = 0.0
-        self.loading: dict[tuple[int, str, date], asyncio.Task[Week]] = {}
+        self.loading: dict[tuple[int | Teacher, str, date], asyncio.Task[Week]] = {}
 
     async def _get(self, path: str, params: dict):
         loop = asyncio.get_running_loop()
@@ -184,16 +194,32 @@ class KgeuClient:
     async def catalog(self, year: str) -> list[Group]:
         return parse_catalog(await self._get("/api/raspGrouplist", {"year": year}))
 
-    async def _load_week(self, group_id: int, year: str, anchor: date) -> Week:
+    async def teachers(self, year: str) -> list[Teacher]:
+        rows = data_field(await self._get("/api/raspTeacherlist", {"year": year}))
+        try:
+            if not isinstance(rows, list) or not rows:
+                raise ValueError
+            teachers = []
+            for row in rows:
+                teacher = Teacher(row["id"], clean_text(row["name"]))
+                if type(teacher.id) is not int or teacher.id <= 0 or not teacher.name:
+                    raise ValueError
+                teachers.append(teacher)
+            return teachers
+        except (AttributeError, TypeError, ValueError, KeyError) as error:
+            raise SourceUnavailable("Некорректный каталог преподавателей") from error
+
+    async def _load_week(self, target: int | Teacher, year: str, anchor: date) -> Week:
+        params = {"idTeacher": target.id} if isinstance(target, Teacher) else {"idGroup": target}
         payload = await self._get("/api/Rasp", {
-            "idGroup": group_id,
+            **params,
             "sdate": anchor.isoformat(),
             "year": year,
         })
-        return parse_week(payload, group_id, self.clock())
+        return parse_week(payload, target, self.clock())
 
-    async def _week(self, group_id: int, year: str, anchor: date) -> Week:
-        key = (group_id, year, anchor)
+    async def _week(self, target: int | Teacher, year: str, anchor: date) -> Week:
+        key = (target, year, anchor)
         task = self.loading.get(key)
         if task is None:
             task = asyncio.create_task(self._load_week(*key))
@@ -213,7 +239,7 @@ class KgeuClient:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def schedules(self, group_id: int, days: list[date]) -> dict[date, Schedule | SourceUnavailable]:
+    async def schedules(self, target: int | Teacher, days: list[date]) -> dict[date, Schedule | SourceUnavailable]:
         loaded: dict[tuple[str, date], Week | SourceUnavailable] = {}
         result = {}
 
@@ -221,7 +247,7 @@ class KgeuClient:
             key = (year, anchor)
             if key not in loaded:
                 try:
-                    loaded[key] = await self._week(group_id, year, anchor)
+                    loaded[key] = await self._week(target, year, anchor)
                 except SourceUnavailable as error:
                     loaded[key] = error
             return loaded[key]
